@@ -37,8 +37,11 @@ function fitwell_admin_table_exists(PDO $pdo, string $table): bool
 {
     $allowed = ['users','fitness_profiles','workout_logs','nutrition_logs','water_logs','progress_records','coach_verifications','coach_client_assignments','daily_checkins','exercise_performance_logs','coach_ai_client_summaries','coach_ai_periodic_reports','coach_training_plans','coach_training_plan_progress','coach_assignment_audit_logs','coach_verification_audit_logs','subscription_plans','user_subscriptions','nutrition_food_catalog','exercise_catalog_overrides','system_settings','admin_action_audit_logs'];
     if (!in_array($table, $allowed, true)) return false;
-    $stmt = $pdo->query('SHOW TABLES LIKE ' . $pdo->quote($table));
-    return (bool)$stmt->fetchColumn();
+
+    $stmt = $pdo->prepare("SELECT COUNT(*) FROM information_schema.tables
+        WHERE table_schema = 'public' AND table_name = :table");
+    $stmt->execute([':table' => $table]);
+    return (int)$stmt->fetchColumn() > 0;
 }
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
@@ -54,9 +57,9 @@ try {
             $counts['suspended_accounts'] = (int)$pdo->query("SELECT COUNT(*) FROM users WHERE account_status='suspended'")->fetchColumn();
             $counts['pending_coaches'] = (int)$pdo->query("SELECT COUNT(*) FROM coach_verifications WHERE status IN ('pending','needs_info')")->fetchColumn();
             $counts['active_assignments'] = (int)$pdo->query("SELECT COUNT(*) FROM coach_client_assignments WHERE status='active'")->fetchColumn();
-            $counts['workouts_30d'] = (int)$pdo->query('SELECT COUNT(*) FROM workout_logs WHERE workout_date >= DATE_SUB(CURDATE(), INTERVAL 30 DAY)')->fetchColumn();
-            $counts['nutrition_days_30d'] = (int)$pdo->query('SELECT COUNT(DISTINCT DATE(logged_at)) FROM nutrition_logs WHERE logged_at >= DATE_SUB(NOW(), INTERVAL 30 DAY)')->fetchColumn();
-            $counts['active_subscriptions'] = fitwell_admin_table_exists($pdo, 'user_subscriptions') ? (int)$pdo->query("SELECT COUNT(*) FROM user_subscriptions WHERE status IN ('active','trial') AND (end_date IS NULL OR end_date >= CURDATE())")->fetchColumn() : 0;
+            $counts['workouts_30d'] = (int)$pdo->query("SELECT COUNT(*) FROM workout_logs WHERE workout_date >= (CURRENT_DATE - INTERVAL '30 days')")->fetchColumn();
+            $counts['nutrition_days_30d'] = (int)$pdo->query("SELECT COUNT(DISTINCT DATE(logged_at)) FROM nutrition_logs WHERE logged_at >= (CURRENT_TIMESTAMP - INTERVAL '30 days')")->fetchColumn();
+            $counts['active_subscriptions'] = fitwell_admin_table_exists($pdo, 'user_subscriptions') ? (int)$pdo->query("SELECT COUNT(*) FROM user_subscriptions WHERE status IN ('active','trial') AND (end_date IS NULL OR end_date >= CURRENT_DATE)")->fetchColumn() : 0;
             $recent = $pdo->query("SELECT id, full_name, email, role, account_status, created_at FROM users ORDER BY created_at DESC, id DESC LIMIT 8")->fetchAll();
             $byRole = $pdo->query("SELECT role, COUNT(*) AS total FROM users GROUP BY role ORDER BY role")->fetchAll();
             $byStatus = $pdo->query("SELECT account_status, COUNT(*) AS total FROM users GROUP BY account_status ORDER BY account_status")->fetchAll();
@@ -72,23 +75,16 @@ try {
                     (SELECT COUNT(*) FROM nutrition_logs n WHERE DATE(n.logged_at)=d.day) AS meal_entries,
                     (SELECT COUNT(*) FROM water_logs wl WHERE DATE(wl.consumed_at)=d.day) AS water_entries
                 FROM (
-                    SELECT DATE_SUB(CURDATE(), INTERVAL seq DAY) AS day
-                    FROM (
-                        SELECT 0 AS seq UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4
-                        UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9
-                        UNION ALL SELECT 10 UNION ALL SELECT 11 UNION ALL SELECT 12 UNION ALL SELECT 13 UNION ALL SELECT 14
-                        UNION ALL SELECT 15 UNION ALL SELECT 16 UNION ALL SELECT 17 UNION ALL SELECT 18 UNION ALL SELECT 19
-                        UNION ALL SELECT 20 UNION ALL SELECT 21 UNION ALL SELECT 22 UNION ALL SELECT 23 UNION ALL SELECT 24
-                        UNION ALL SELECT 25 UNION ALL SELECT 26 UNION ALL SELECT 27 UNION ALL SELECT 28 UNION ALL SELECT 29
-                    ) days
+                    SELECT CURRENT_DATE - series.day_offset AS day
+                    FROM generate_series(0, 29) AS series(day_offset)
                 ) d ORDER BY d.day ASC
             ")->fetchAll();
             $totals = [
-                'registrations_30d' => (int)$pdo->query("SELECT COUNT(*) FROM users WHERE created_at >= DATE_SUB(NOW(), INTERVAL 30 DAY)")->fetchColumn(),
-                'workouts_30d' => (int)$pdo->query("SELECT COUNT(*) FROM workout_logs WHERE workout_date >= DATE_SUB(CURDATE(), INTERVAL 30 DAY)")->fetchColumn(),
-                'meal_entries_30d' => (int)$pdo->query("SELECT COUNT(*) FROM nutrition_logs WHERE logged_at >= DATE_SUB(NOW(), INTERVAL 30 DAY)")->fetchColumn(),
-                'water_entries_30d' => (int)$pdo->query("SELECT COUNT(*) FROM water_logs WHERE consumed_at >= DATE_SUB(NOW(), INTERVAL 30 DAY)")->fetchColumn(),
-                'active_users_30d' => (int)$pdo->query("SELECT COUNT(DISTINCT user_id) FROM workout_logs WHERE workout_date >= DATE_SUB(CURDATE(), INTERVAL 30 DAY)")->fetchColumn()
+                'registrations_30d' => (int)$pdo->query("SELECT COUNT(*) FROM users WHERE created_at >= (CURRENT_TIMESTAMP - INTERVAL '30 days')")->fetchColumn(),
+                'workouts_30d' => (int)$pdo->query("SELECT COUNT(*) FROM workout_logs WHERE workout_date >= (CURRENT_DATE - INTERVAL '30 days')")->fetchColumn(),
+                'meal_entries_30d' => (int)$pdo->query("SELECT COUNT(*) FROM nutrition_logs WHERE logged_at >= (CURRENT_TIMESTAMP - INTERVAL '30 days')")->fetchColumn(),
+                'water_entries_30d' => (int)$pdo->query("SELECT COUNT(*) FROM water_logs WHERE consumed_at >= (CURRENT_TIMESTAMP - INTERVAL '30 days')")->fetchColumn(),
+                'active_users_30d' => (int)$pdo->query("SELECT COUNT(DISTINCT user_id) FROM workout_logs WHERE workout_date >= (CURRENT_DATE - INTERVAL '30 days')")->fetchColumn()
             ];
             $goals = $pdo->query("SELECT COALESCE(NULLIF(fp.fitness_goal,''),'Not specified') AS goal, COUNT(*) AS total FROM fitness_profiles fp GROUP BY fp.fitness_goal ORDER BY total DESC LIMIT 8")->fetchAll();
             fitwell_json(['ok'=>true,'totals'=>$totals,'daily'=>$daily,'goals'=>$goals]);
@@ -161,9 +157,9 @@ try {
             if($q!==''){$where='(a.description LIKE :q1 OR a.action_type LIKE :q2 OR a.target_type LIKE :q3 OR a.admin_name LIKE :q4)';$like='%'.$q.'%';$params=[':q1'=>$like,':q2'=>$like,':q3'=>$like,':q4'=>$like];}
             $union = "SELECT a.id,a.action_type,a.target_type,a.target_id,a.description,a.created_at,u.full_name AS admin_name FROM admin_action_audit_logs a LEFT JOIN users u ON u.id=a.admin_id
                 UNION ALL
-                SELECT al.id,CONCAT('coach_verification_',al.new_status) AS action_type,'coach_verification' AS target_type,al.verification_id AS target_id,CONCAT('Coach ',COALESCE(c.full_name,'(account unavailable)'),': ',COALESCE(al.previous_status,'new'),' → ',al.new_status,IF(al.decision_note IS NULL OR al.decision_note='','',CONCAT(' · ',al.decision_note))) AS description,al.created_at,r.full_name AS admin_name FROM coach_verification_audit_logs al LEFT JOIN coach_verifications cv ON cv.id=al.verification_id LEFT JOIN users c ON c.id=cv.user_id LEFT JOIN users r ON r.id=al.reviewer_id
+                SELECT al.id,CONCAT('coach_verification_',al.new_status) AS action_type,'coach_verification' AS target_type,al.verification_id AS target_id,CONCAT('Coach ',COALESCE(c.full_name,'(account unavailable)'),': ',COALESCE(al.previous_status,'new'),' → ',al.new_status,CASE WHEN al.decision_note IS NULL OR al.decision_note = '' THEN '' ELSE CONCAT(' · ', al.decision_note) END) AS description,al.created_at,r.full_name AS admin_name FROM coach_verification_audit_logs al LEFT JOIN coach_verifications cv ON cv.id=al.verification_id LEFT JOIN users c ON c.id=cv.user_id LEFT JOIN users r ON r.id=al.reviewer_id
                 UNION ALL
-                SELECT al.id,CONCAT('client_assignment_',al.new_status) AS action_type,'client_assignment' AS target_type,al.assignment_id AS target_id,CONCAT('Client assignment ',al.assignment_id,': ',COALESCE(al.previous_status,'new'),' → ',al.new_status,IF(al.decision_note IS NULL OR al.decision_note='','',CONCAT(' · ',al.decision_note))) AS description,al.created_at,r.full_name AS admin_name FROM coach_assignment_audit_logs al LEFT JOIN users r ON r.id=al.reviewer_id";
+                SELECT al.id,CONCAT('client_assignment_',al.new_status) AS action_type,'client_assignment' AS target_type,al.assignment_id AS target_id,CONCAT('Client assignment ',al.assignment_id,': ',COALESCE(al.previous_status,'new'),' → ',al.new_status,CASE WHEN al.decision_note IS NULL OR al.decision_note = '' THEN '' ELSE CONCAT(' · ', al.decision_note) END) AS description,al.created_at,r.full_name AS admin_name FROM coach_assignment_audit_logs al LEFT JOIN users r ON r.id=al.reviewer_id";
             $stmt=$pdo->prepare("SELECT * FROM ($union) a WHERE $where ORDER BY a.created_at DESC,a.id DESC LIMIT 300");$stmt->execute($params);
             fitwell_json(['ok'=>true,'logs'=>$stmt->fetchAll()]);
         }
@@ -194,7 +190,7 @@ try {
         $id=filter_var($_POST['user_id']??null,FILTER_VALIDATE_INT,['options'=>['min_range'=>1]]);$status=fitwell_text($_POST['account_status']??'',20);
         if(!$id||!in_array($status,['active','suspended','disabled'],true))fitwell_json(['ok'=>false,'message'=>'Choose a valid account and status.'],422);
         if((int)$id===(int)$admin['id'])fitwell_json(['ok'=>false,'message'=>'You cannot change your own administrator account status here.'],409);
-        $q=$pdo->prepare("SELECT id,role,account_status FROM users WHERE id=:id LIMIT 1 FOR UPDATE");$pdo->beginTransaction();$q->execute([':id'=>$id]);$target=$q->fetch();
+        $pdo->beginTransaction();$q=$pdo->prepare("SELECT id,role,account_status FROM users WHERE id=:id LIMIT 1 FOR UPDATE");$q->execute([':id'=>$id]);$target=$q->fetch();
         if(!$target){$pdo->rollBack();fitwell_json(['ok'=>false,'message'=>'Account not found.'],404);}if($target['role']==='admin'){$pdo->rollBack();fitwell_json(['ok'=>false,'message'=>'Administrator accounts cannot be modified from this screen.'],403);}
         $up=$pdo->prepare('UPDATE users SET account_status=:status WHERE id=:id');$up->execute([':status'=>$status,':id'=>$id]);fitwell_admin_audit($pdo,$admin,'account_status_changed','user',(int)$id,'Changed account status from '.$target['account_status'].' to '.$status,['role'=>$target['role']]);$pdo->commit();fitwell_json(['ok'=>true,'message'=>'Account status updated.']);
     }
@@ -203,7 +199,7 @@ try {
         $id=filter_var($_POST['id']??0,FILTER_VALIDATE_INT);$name=fitwell_text($_POST['plan_name']??'',120);$description=fitwell_text($_POST['description']??'',500);$price=fitwell_admin_nullable_number($_POST['price']??'0',99999999);$cycle=fitwell_text($_POST['billing_cycle']??'monthly',20);$features=fitwell_text($_POST['features_text']??'',5000);
         if($name===''||$price===null||!in_array($cycle,['weekly','monthly','yearly','one_time'],true))fitwell_json(['ok'=>false,'message'=>'Enter a valid plan name, non-negative price and billing cycle.'],422);
         if($id>0){$q=$pdo->prepare('UPDATE subscription_plans SET plan_name=:name,description=:description,price=:price,billing_cycle=:cycle,features_text=:features WHERE id=:id');$q->execute([':name'=>$name,':description'=>$description?:null,':price'=>$price,':cycle'=>$cycle,':features'=>$features?:null,':id'=>$id]);$targetId=(int)$id;$verb='updated';}
-        else{$q=$pdo->prepare('INSERT INTO subscription_plans (plan_name,description,price,billing_cycle,features_text,created_by) VALUES (:name,:description,:price,:cycle,:features,:admin)');$q->execute([':name'=>$name,':description'=>$description?:null,':price'=>$price,':cycle'=>$cycle,':features'=>$features?:null,':admin'=>(int)$admin['id']]);$targetId=(int)$pdo->lastInsertId();$verb='created';}
+        else{$q=$pdo->prepare('INSERT INTO subscription_plans (plan_name,description,price,billing_cycle,features_text,created_by) VALUES (:name,:description,:price,:cycle,:features,:admin) RETURNING id');$q->execute([':name'=>$name,':description'=>$description?:null,':price'=>$price,':cycle'=>$cycle,':features'=>$features?:null,':admin'=>(int)$admin['id']]);$targetId=(int)$q->fetchColumn();$verb='created';}
         fitwell_admin_audit($pdo,$admin,'subscription_plan_'.$verb,'subscription_plan',$targetId,'Subscription plan '.$verb.': '.$name,['price'=>$price,'billing_cycle'=>$cycle]);fitwell_json(['ok'=>true,'message'=>'Subscription plan '.$verb.'.']);
     }
 
@@ -218,7 +214,7 @@ try {
         $validDate=static function(string $v):bool{$d=DateTimeImmutable::createFromFormat('!Y-m-d',$v);return $d&&$d->format('Y-m-d')===$v;};
         if(!$userId||!$planId||!$validDate($start)||($end!==''&&!$validDate($end))||($end!==''&&$end<$start))fitwell_json(['ok'=>false,'message'=>'Choose a client, plan and valid date range.'],422);
         $userCheck=$pdo->prepare("SELECT id FROM users WHERE id=:id AND role='fitness_user' AND account_status='active'");$userCheck->execute([':id'=>$userId]);$planCheck=$pdo->prepare('SELECT id FROM subscription_plans WHERE id=:id AND is_active=1');$planCheck->execute([':id'=>$planId]);if(!$userCheck->fetchColumn()||!$planCheck->fetchColumn())fitwell_json(['ok'=>false,'message'=>'The client or active subscription plan could not be found.'],404);
-        $pdo->beginTransaction();$pdo->prepare("UPDATE user_subscriptions SET status='expired',updated_at=CURRENT_TIMESTAMP WHERE user_id=:uid AND status IN ('active','trial')")->execute([':uid'=>$userId]);$ins=$pdo->prepare("INSERT INTO user_subscriptions (user_id,plan_id,status,start_date,end_date,admin_notes,created_by) VALUES (:uid,:pid,'active',:start,:end,:notes,:admin)");$ins->execute([':uid'=>$userId,':pid'=>$planId,':start'=>$start,':end'=>$end!==''?$end:null,':notes'=>$notes?:null,':admin'=>(int)$admin['id']]);$subId=(int)$pdo->lastInsertId();fitwell_admin_audit($pdo,$admin,'subscription_assigned','subscription',$subId,'Assigned a subscription plan to a fitness user.',['user_id'=>$userId,'plan_id'=>$planId]);$pdo->commit();fitwell_json(['ok'=>true,'message'=>'Subscription assigned. No payment was processed.']);
+        $pdo->beginTransaction();$pdo->prepare("UPDATE user_subscriptions SET status='expired',updated_at=CURRENT_TIMESTAMP WHERE user_id=:uid AND status IN ('active','trial')")->execute([':uid'=>$userId]);$ins=$pdo->prepare("INSERT INTO user_subscriptions (user_id,plan_id,status,start_date,end_date,admin_notes,created_by) VALUES (:uid,:pid,'active',:start,:end,:notes,:admin) RETURNING id");$ins->execute([':uid'=>$userId,':pid'=>$planId,':start'=>$start,':end'=>$end!==''?$end:null,':notes'=>$notes?:null,':admin'=>(int)$admin['id']]);$subId=(int)$ins->fetchColumn();fitwell_admin_audit($pdo,$admin,'subscription_assigned','subscription',$subId,'Assigned a subscription plan to a fitness user.',['user_id'=>$userId,'plan_id'=>$planId]);$pdo->commit();fitwell_json(['ok'=>true,'message'=>'Subscription assigned. No payment was processed.']);
     }
 
     if($action==='set_subscription_status'){
@@ -229,7 +225,7 @@ try {
     if($action==='toggle_exercise'){
         $id=fitwell_text($_POST['exercise_id']??'',120);$enabled=fitwell_admin_bool($_POST['is_enabled']??'0');$note=fitwell_text($_POST['admin_note']??'',500);if($id==='')fitwell_json(['ok'=>false,'message'=>'Exercise ID is required.'],422);
         $path=dirname(__DIR__,2).'/private_uploads/exercise_library/exercises.json';$data=is_file($path)?json_decode((string)file_get_contents($path),true):null;$exists=false;if(is_array($data))foreach($data as $item)if((string)($item['id']??'')===$id){$exists=true;break;}if(!$exists)fitwell_json(['ok'=>false,'message'=>'Exercise is not part of the installed local catalog.'],404);
-        $q=$pdo->prepare('INSERT INTO exercise_catalog_overrides (exercise_id,is_enabled,admin_note,updated_by) VALUES (:id,:enabled,:note,:admin) ON DUPLICATE KEY UPDATE is_enabled=VALUES(is_enabled),admin_note=VALUES(admin_note),updated_by=VALUES(updated_by)');$q->execute([':id'=>$id,':enabled'=>$enabled,':note'=>$note?:null,':admin'=>(int)$admin['id']]);fitwell_admin_audit($pdo,$admin,'exercise_visibility_changed','exercise',null,($enabled?'Enabled':'Disabled').' exercise catalog item.',['exercise_id'=>$id]);fitwell_json(['ok'=>true,'message'=>'Exercise availability updated.']);
+        $q=$pdo->prepare('INSERT INTO exercise_catalog_overrides (exercise_id,is_enabled,admin_note,updated_by) VALUES (:id,:enabled,:note,:admin) ON CONFLICT (exercise_id) DO UPDATE SET is_enabled=EXCLUDED.is_enabled, admin_note=EXCLUDED.admin_note, updated_by=EXCLUDED.updated_by');$q->execute([':id'=>$id,':enabled'=>$enabled,':note'=>$note?:null,':admin'=>(int)$admin['id']]);fitwell_admin_audit($pdo,$admin,'exercise_visibility_changed','exercise',null,($enabled?'Enabled':'Disabled').' exercise catalog item.',['exercise_id'=>$id]);fitwell_json(['ok'=>true,'message'=>'Exercise availability updated.']);
     }
 
     if($action==='save_food'){
@@ -237,7 +233,7 @@ try {
         foreach([['raw'=>$_POST['calories']??'','value'=>$cal],['raw'=>$_POST['protein_g']??'','value'=>$protein],['raw'=>$_POST['carbohydrates_g']??'','value'=>$carbs],['raw'=>$_POST['fats_g']??'','value'=>$fats]] as $field){if(trim((string)$field['raw'])!==''&&$field['value']===null)fitwell_json(['ok'=>false,'message'=>'Nutrition values must be non-negative numbers.'],422);}
         if($name===''||$serving==='')fitwell_json(['ok'=>false,'message'=>'Food name and serving size are required.'],422);
         if($id>0){$q=$pdo->prepare('UPDATE nutrition_food_catalog SET food_name=:name,serving_size=:serving,category=:category,calories=:cal,protein_g=:protein,carbohydrates_g=:carbs,fats_g=:fats WHERE id=:id');$q->execute([':name'=>$name,':serving'=>$serving,':category'=>$category?:null,':cal'=>$cal,':protein'=>$protein,':carbs'=>$carbs,':fats'=>$fats,':id'=>$id]);$foodId=(int)$id;$verb='updated';}
-        else{$q=$pdo->prepare('INSERT INTO nutrition_food_catalog (food_name,serving_size,category,calories,protein_g,carbohydrates_g,fats_g,created_by) VALUES (:name,:serving,:category,:cal,:protein,:carbs,:fats,:admin)');$q->execute([':name'=>$name,':serving'=>$serving,':category'=>$category?:null,':cal'=>$cal,':protein'=>$protein,':carbs'=>$carbs,':fats'=>$fats,':admin'=>(int)$admin['id']]);$foodId=(int)$pdo->lastInsertId();$verb='created';}
+        else{$q=$pdo->prepare('INSERT INTO nutrition_food_catalog (food_name,serving_size,category,calories,protein_g,carbohydrates_g,fats_g,created_by) VALUES (:name,:serving,:category,:cal,:protein,:carbs,:fats,:admin) RETURNING id');$q->execute([':name'=>$name,':serving'=>$serving,':category'=>$category?:null,':cal'=>$cal,':protein'=>$protein,':carbs'=>$carbs,':fats'=>$fats,':admin'=>(int)$admin['id']]);$foodId=(int)$q->fetchColumn();$verb='created';}
         fitwell_admin_audit($pdo,$admin,'nutrition_food_'.$verb,'nutrition_food',$foodId,'Nutrition catalog entry '.$verb.': '.$name);fitwell_json(['ok'=>true,'message'=>'Nutrition catalog entry '.$verb.'.']);
     }
 
@@ -249,7 +245,7 @@ try {
         $site=fitwell_text($_POST['site_name']??'FitWell',80);$registration=fitwell_admin_bool($_POST['registration_enabled']??'0');$ai=fitwell_admin_bool($_POST['ai_enabled']??'0');$limit=filter_var($_POST['ai_generation_limit_per_hour']??3,FILTER_VALIDATE_INT,['options'=>['min_range'=>1,'max_range'=>20]]);
         if($site===''||$limit===false)fitwell_json(['ok'=>false,'message'=>'Enter a site name and an AI limit from 1 to 20.'],422);
         $settings=['site_name'=>$site,'registration_enabled'=>(string)$registration,'ai_enabled'=>(string)$ai,'ai_generation_limit_per_hour'=>(string)$limit];
-        foreach($settings as $key=>$value){$q=$pdo->prepare('INSERT INTO system_settings (setting_key,setting_value,updated_by) VALUES (:key,:value,:admin) ON DUPLICATE KEY UPDATE setting_value=VALUES(setting_value),updated_by=VALUES(updated_by)');$q->execute([':key'=>$key,':value'=>$value,':admin'=>(int)$admin['id']]);}
+        foreach($settings as $key=>$value){$q=$pdo->prepare('INSERT INTO system_settings (setting_key,setting_value,updated_by) VALUES (:key,:value,:admin) ON CONFLICT (setting_key) DO UPDATE SET setting_value=EXCLUDED.setting_value, updated_by=EXCLUDED.updated_by');$q->execute([':key'=>$key,':value'=>$value,':admin'=>(int)$admin['id']]);}
         fitwell_admin_audit($pdo,$admin,'system_settings_updated','system',null,'Updated FitWell site, registration and AI generation settings.',['registration_enabled'=>$registration,'ai_enabled'=>$ai,'ai_generation_limit_per_hour'=>$limit]);fitwell_json(['ok'=>true,'message'=>'System settings saved.']);
     }
 
